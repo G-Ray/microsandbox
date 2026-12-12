@@ -41,6 +41,8 @@ use crate::ui;
 
 const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(feature = "net")]
+const HTTP_PROXY_SCHEME_PREFIX: &str = "http://";
+#[cfg(feature = "net")]
 const MANAGED_SECRET_REFERENCE_PREFIX: &str = "msb-managed/";
 
 //--------------------------------------------------------------------------------------------------
@@ -1057,8 +1059,8 @@ fn interpolate_value(value: &mut Value, path: &mut Vec<String>) -> anyhow::Resul
     match value {
         Value::String(text) => {
             if is_uninterpolated_secret_field_path(path) {
-                // Keep secret source identifiers (`env`, `store`, `password_env`,
-                // `password_store`) and `value.literal` verbatim without `${...}` expansion.
+                // Keep new secret source identifiers (`env`, `store`, `password_store`)
+                // and `value.literal` verbatim without `${...}` expansion.
             } else if is_secret_value_path(path)
                 && let Some(name) = exact_env_reference(text)
             {
@@ -1100,9 +1102,7 @@ fn is_uninterpolated_secret_field_path(path: &[String]) -> bool {
     ) || matches!(
         path,
         [network, proxy, field]
-            if network == "network"
-                && proxy == "proxy"
-                && matches!(field.as_str(), "password_env" | "password_store")
+            if network == "network" && proxy == "proxy" && field == "password_store"
     )
 }
 
@@ -1834,8 +1834,8 @@ fn materialize_network_patch(
                 options.socks4_user_id = object.user_id.clone();
                 if object
                     .url
-                    .get(..7)
-                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+                    .get(..HTTP_PROXY_SCHEME_PREFIX.len())
+                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case(HTTP_PROXY_SCHEME_PREFIX))
                 {
                     options.http_connect_username = object.username.clone();
                     options.http_connect_password_env = object.password_env.clone();

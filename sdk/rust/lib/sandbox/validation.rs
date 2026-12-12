@@ -17,6 +17,8 @@ use super::{
 };
 #[cfg(feature = "local")]
 use crate::config::{GlobalConfig, GlobalConfigPatch};
+#[cfg(all(feature = "local", feature = "net"))]
+use crate::secret_store::backend::SecretStore;
 #[cfg(feature = "local")]
 use crate::snapshot::SnapshotReference;
 use crate::{MicrosandboxError, MicrosandboxResult};
@@ -116,8 +118,6 @@ pub(crate) fn parse_image_reference(reference: &str) -> MicrosandboxResult<Refer
 /// Reject malformed or reserved caller-supplied host secret-store references offline.
 #[cfg(all(feature = "local", feature = "net"))]
 fn validate_offline_secret_store_refs(config: &SandboxConfig) -> MicrosandboxResult<()> {
-    use crate::secret_store::backend::SecretStore;
-
     if let Some(secrets) = &config.spec.network.secrets {
         for entry in &secrets.secrets {
             if let Some(SecretSource::Store { reference }) = &entry.source {
