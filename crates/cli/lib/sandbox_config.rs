@@ -490,7 +490,8 @@ enum SecretValueInput {
 enum SecretValueObject {
     Env(String),
     Store(String),
-    Raw(String),
+    Literal(String),
+    Template(String),
 }
 
 #[derive(Debug, Clone, Default, Deserialize, ConfigPatch)]
@@ -723,7 +724,7 @@ impl<'de> Deserialize<'de> for SecretValueInput {
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str(
-                    "a string or a secret source object (`{ store: ... }`, `{ env: ... }`, or `{ raw: ... }`)",
+                    "a string or a secret source object (`{ store: ... }`, `{ env: ... }`, `{ literal: ... }`, or `{ template: ... }`)",
                 )
             }
 
@@ -747,20 +748,24 @@ impl<'de> Deserialize<'de> for SecretValueInput {
             {
                 let Some((key, value)) = map.next_entry::<String, String>()? else {
                     return Err(de::Error::custom(
-                        "value must contain exactly one of `store`, `env`, or `raw`",
+                        "value must contain exactly one of `store`, `env`, `literal`, or `template`",
                     ));
                 };
                 if map.next_entry::<String, de::IgnoredAny>()?.is_some() {
                     return Err(de::Error::custom(
-                        "value must contain exactly one of `store`, `env`, or `raw`",
+                        "value must contain exactly one of `store`, `env`, `literal`, or `template`",
                     ));
                 }
                 let object = match key.as_str() {
                     "store" => SecretValueObject::Store(value),
                     "env" | "$msb_env" => SecretValueObject::Env(value),
-                    "raw" => SecretValueObject::Raw(value),
+                    "literal" => SecretValueObject::Literal(value),
+                    "template" => SecretValueObject::Template(value),
                     _ => {
-                        return Err(de::Error::unknown_field(&key, &["store", "env", "raw"]));
+                        return Err(de::Error::unknown_field(
+                            &key,
+                            &["store", "env", "literal", "template"],
+                        ));
                     }
                 };
                 Ok(SecretValueInput::Object(object))
@@ -1053,7 +1058,7 @@ fn interpolate_value(value: &mut Value, path: &mut Vec<String>) -> anyhow::Resul
         Value::String(text) => {
             if is_uninterpolated_secret_field_path(path) {
                 // Keep secret source identifiers (`env`, `store`, `password_env`,
-                // `password_store`) and `value.raw` verbatim without `${...}` expansion.
+                // `password_store`) and `value.literal` verbatim without `${...}` expansion.
             } else if is_secret_value_path(path)
                 && let Some(name) = exact_env_reference(text)
             {
@@ -1091,7 +1096,7 @@ fn is_uninterpolated_secret_field_path(path: &[String]) -> bool {
         [secrets, _, value, key]
             if secrets == "secrets"
                 && value == "value"
-                && matches!(key.as_str(), "raw" | "env" | "store" | "$msb_env")
+                && matches!(key.as_str(), "literal" | "env" | "store" | "$msb_env")
     ) || matches!(
         path,
         [network, proxy, field]
@@ -2050,7 +2055,8 @@ fn materialize_secrets(
     for (name, input) in input {
         let (value, source) = match &input.value {
             Some(SecretValueInput::Literal(value))
-            | Some(SecretValueInput::Object(SecretValueObject::Raw(value))) => {
+            | Some(SecretValueInput::Object(SecretValueObject::Literal(value)))
+            | Some(SecretValueInput::Object(SecretValueObject::Template(value))) => {
                 (Zeroizing::new(value.clone()), None)
             }
             Some(SecretValueInput::Object(SecretValueObject::Env(env))) => {
@@ -3455,14 +3461,19 @@ secrets:
     allow: [oauth2.googleapis.com]
   LEGACY_PASS:
     value:
-      raw: "p@ss${not-an-env}"
+      literal: "p@ss${not-an-env}"
     allow: [legacy.example.com]
   LITERAL_ENV_SYNTAX:
     value:
-      raw: "${PATH}"
+      literal: "${PATH}"
     allow: [literal.example.com]
+  COMPOSED_SECRET:
+    value:
+      template: "prefix-${PATH}"
+    allow: [template.example.com]
 "#,
         );
+        let path_env = std::env::var("PATH").unwrap();
         let resolved = resolve(
             &SandboxConfigSources::default().source(SandboxConfigKind::Root, store_only.clone()),
         )
@@ -3494,18 +3505,26 @@ secrets:
         assert_eq!(by_name["LEGACY_PASS"].value.as_str(), "p@ss${not-an-env}");
         assert_eq!(by_name["LITERAL_ENV_SYNTAX"].source, None);
         assert_eq!(by_name["LITERAL_ENV_SYNTAX"].value.as_str(), "${PATH}");
+        assert_eq!(by_name["COMPOSED_SECRET"].source, None);
+        assert_eq!(
+            by_name["COMPOSED_SECRET"].value.as_str(),
+            format!("prefix-{path_env}")
+        );
 
-        // Scoped --secret-conf also keeps value.raw verbatim without interpolation,
-        // and source identifiers (`value.env`, `value.store`, `network.proxy.password_store`)
-        // never expand `${...}` environment variables into identifiers or diagnostics.
-        let scoped_raw = write_config(
+        // Scoped --secret-conf also keeps value.literal verbatim without interpolation,
+        // expands value.template, and never expands `${...}` in source identifiers.
+        let scoped_literal = write_config(
             dir.path(),
-            "scoped-raw.yaml",
+            "scoped-literal.yaml",
             r#"
 SCOPED_PASS:
   value:
-    raw: "raw${unexpanded}"
+    literal: "literal${unexpanded}"
   allow: [scoped.example.com]
+SCOPED_TEMPLATE:
+  value:
+    template: "scoped-${PATH}"
+  allow: [template.example.com]
 UNINTERPOLATED_STORE:
   value:
     store: "team/${PATH}"
@@ -3513,7 +3532,7 @@ UNINTERPOLATED_STORE:
 "#,
         );
         let resolved = resolve(
-            &SandboxConfigSources::default().source(SandboxConfigKind::Secrets, scoped_raw),
+            &SandboxConfigSources::default().source(SandboxConfigKind::Secrets, scoped_literal),
         )
         .unwrap();
         let mut spec = microsandbox_types::SandboxSpec::default();
@@ -3529,7 +3548,12 @@ UNINTERPOLATED_STORE:
         assert_eq!(scoped_by_name["SCOPED_PASS"].source, None);
         assert_eq!(
             scoped_by_name["SCOPED_PASS"].value.as_str(),
-            "raw${unexpanded}"
+            "literal${unexpanded}"
+        );
+        assert_eq!(scoped_by_name["SCOPED_TEMPLATE"].source, None);
+        assert_eq!(
+            scoped_by_name["SCOPED_TEMPLATE"].value.as_str(),
+            format!("scoped-{path_env}")
         );
         assert_eq!(
             scoped_by_name["UNINTERPOLATED_STORE"].source,
@@ -3645,7 +3669,7 @@ secrets:
     value: {}
     allow: [api.example.com]
 "#,
-                "value must contain exactly one of `store`, `env`, or `raw`",
+                "value must contain exactly one of `store`, `env`, `literal`, or `template`",
             ),
             (
                 "both.yaml",
@@ -3657,7 +3681,7 @@ secrets:
       store: service/api-key
     allow: [api.example.com]
 "#,
-                "value must contain exactly one of `store`, `env`, or `raw`",
+                "value must contain exactly one of `store`, `env`, `literal`, or `template`",
             ),
             (
                 "unknown.yaml",
@@ -3669,6 +3693,17 @@ secrets:
     allow: [api.example.com]
 "#,
                 "unknown field `unknown`",
+            ),
+            (
+                "missing-template-var.yaml",
+                r#"
+secrets:
+  API_KEY:
+    value:
+      template: "prefix-${MSB_TEST_MISSING_TEMPLATE_VAR_999}"
+    allow: [api.example.com]
+"#,
+                "is not set",
             ),
             (
                 "braced-env.yaml",
