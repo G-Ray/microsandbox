@@ -9,7 +9,7 @@ use microsandbox::sandbox::{
     ChangeKind, ConfigPlannedChange, ModificationDisposition, ModificationWarning, PlannedChange,
     ResizeOperation, ResourceConvergenceState, ResourceKind, ResourceResizeStatus,
     SandboxModificationBuilder, SandboxModificationPlan, SandboxRecord, SecretChangeKind,
-    SecretPlannedChange, SecretSource,
+    SecretPlannedChange,
 };
 
 use super::common;
@@ -102,8 +102,8 @@ pub struct ModifyArgs {
     #[arg(short, long, value_name = "PATH")]
     pub workdir: Option<String>,
 
-    /// Add or rotate a secret from a host environment variable
-    /// (`NAME[:OPTIONS]@HOST[,HOST...]`).
+    /// Add or rotate a secret from a host environment variable, or from the
+    /// host secret store with `store=REF` (`NAME[:OPTIONS]@HOST[,HOST...]`).
     ///
     /// `no-headers`, `headers=`, `query`, or `body` replace the whole
     /// substitution rule; without them the current rule is kept.
@@ -510,9 +510,10 @@ fn apply_secret_args(
     args: &ModifyArgs,
 ) -> anyhow::Result<SandboxModificationBuilder> {
     for spec in common::merge_secrets(&args.secrets, "modify")? {
+        let source = spec.source();
         let name = spec.env_var;
         builder = builder.secret(|mut s| {
-            s = s.env(&name).source(SecretSource::Env { var: name.clone() });
+            s = s.env(&name).source(source);
             // `None` keeps the secret's current rule.
             if let Some(rule) = spec.substitution {
                 s = s.substitution(rule);

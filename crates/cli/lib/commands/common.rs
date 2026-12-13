@@ -22,7 +22,7 @@ use microsandbox_network::config::{PortProtocol, PublishedPort};
 use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
 #[cfg(feature = "net")]
 use microsandbox_types::NetworkRateLimitDirection;
-use microsandbox_types::SecretSubstitution;
+use microsandbox_types::{SecretSource, SecretSubstitution};
 
 use crate::ui;
 
@@ -31,6 +31,9 @@ use crate::ui;
 //--------------------------------------------------------------------------------------------------
 
 static CLI_CONTEXT: OnceLock<Arc<dyn Context>> = OnceLock::new();
+
+/// Reserved host secret-store namespace for SDK-managed references.
+const SECRET_STORE_MANAGED_PREFIX: &str = "msb-managed/";
 
 //--------------------------------------------------------------------------------------------------
 // Functions: Context resolution
@@ -737,17 +740,20 @@ pub struct SandboxOpts {
 
     // --- Secrets ---
     /// Configure a protected secret (`ENV[:OPTIONS]@HOST[,HOST...]`).
-    /// The value is read from the host environment variable ENV at start time
-    /// and stored only as a source reference, never inlined in the sandbox
-    /// config. Inline `ENV=VALUE@HOST` is rejected; export the value and use
-    /// `ENV[:OPTIONS]@HOST[,HOST...]`.
+    /// The value is read from the host environment variable ENV at start time,
+    /// or from the host secret store with `store=REF`, and stored only as a
+    /// source reference, never inlined in the sandbox config. Inline
+    /// `ENV=VALUE@HOST` is rejected; export the value and use
+    /// `ENV[:OPTIONS]@HOST[,HOST...]`, or save it with `msb secret set REF`.
     ///
-    /// OPTIONS are comma-separated: `no-headers`, `headers=[FIELD,...]`,
-    /// `query`, `body`, `passthrough=HOST`, or `passthrough=[HOST,...]`.
+    /// OPTIONS are comma-separated: `store=REF`, `no-headers`,
+    /// `headers=[FIELD,...]`, `query`, `body`, `passthrough=HOST`, or
+    /// `passthrough=[HOST,...]`.
     /// Headers are substituted by default; query and body substitution are off.
     /// `headers=*` selects all headers. Passthrough sends the placeholder unchanged.
     ///
-    /// Example: `--secret 'GH_TOKEN:passthrough=api.anthropic.com@github.com,api.github.com'`.
+    /// Example: `--secret 'GH_TOKEN:passthrough=api.anthropic.com@github.com,api.github.com'`
+    /// or `--secret 'API_KEY:store=service/api-key@api.example.com'`.
     #[cfg(feature = "net")]
     #[arg(long)]
     pub secret: Vec<String>,
@@ -768,6 +774,23 @@ pub(crate) struct ParsedSecret {
     pub(crate) passthrough_hosts: Vec<String>,
     /// The substitution rule, or `None` when no substitution option was given.
     pub(crate) substitution: Option<SecretSubstitution>,
+    /// Host secret-store reference from `store=REF`, or `None` to read the
+    /// same-named host environment variable.
+    pub(crate) store: Option<String>,
+}
+
+impl ParsedSecret {
+    /// The host-side source the secret value is resolved from at start time.
+    pub(crate) fn source(&self) -> SecretSource {
+        match &self.store {
+            Some(reference) => SecretSource::Store {
+                reference: reference.clone(),
+            },
+            None => SecretSource::Env {
+                var: self.env_var.clone(),
+            },
+        }
+    }
 }
 
 /// Parsed public CLI mount options.
@@ -2742,10 +2765,8 @@ fn apply_network_opts(
     // the durable config never stores secret material at rest.
     let secret_specs = merge_secrets(&opts.secret, "create")?;
     for secret in secret_specs {
+        let source = secret.source();
         let env_var = secret.env_var;
-        let source = microsandbox::sandbox::SecretSource::Env {
-            var: env_var.clone(),
-        };
         let rule = secret.substitution.unwrap_or_default();
         builder = builder.secret(|mut s| {
             s = s.env(&env_var).source(source);
@@ -3192,6 +3213,10 @@ fn windows_quote(s: &str) -> String {
 /// needed, so raw secret material never lands in shell history or process
 /// listings.
 ///
+/// The `store=REF` option records a host secret-store reference
+/// (`{kind: store, reference: REF}`) instead, resolved from the host secret
+/// store at start time.
+///
 /// The inline `ENV=VALUE@HOST` form is rejected loudly: the shell would leak
 /// the value regardless, so the value path is SDK-only. Users are pointed at
 /// the `ENV@HOST[,HOST...]` env-var form instead.
@@ -3208,8 +3233,9 @@ pub(crate) fn parse_secret(spec: &str, command: &str) -> anyhow::Result<ParsedSe
         anyhow::bail!(
             "inline secret values (`{name}=VALUE@HOST`) are not supported by `{command}`: \
              the value would be stored in the sandbox config at rest. Export the value as a \
-             host environment variable and reference it with `{name}@HOST` instead, which \
-             is resolved from the environment at start time."
+             host environment variable and reference it with `{name}@HOST`, or store it with \
+             `msb secret set REF` and reference it with `{name}:store=REF@HOST` instead; both \
+             are resolved at start time."
         );
     }
 
@@ -3229,6 +3255,7 @@ pub(crate) fn parse_secret(spec: &str, command: &str) -> anyhow::Result<ParsedSe
         allowed_hosts,
         passthrough_hosts: Vec::new(),
         substitution: None,
+        store: None,
     };
     if let Some(options) = options {
         // `no-headers` and `headers=` express opposite header scopes and must
@@ -3338,8 +3365,15 @@ pub(crate) fn parse_secret(spec: &str, command: &str) -> anyhow::Result<ParsedSe
                     }
                     extend_unique(&mut parsed.passthrough_hosts, parsed_hosts);
                 }
+                value if value.starts_with("store=") => {
+                    if parsed.store.is_some() {
+                        anyhow::bail!("secret `store=` reference may be specified only once");
+                    }
+                    let reference = value.strip_prefix("store=").unwrap_or_default();
+                    parsed.store = Some(validate_secret_store_reference(reference)?);
+                }
                 other => anyhow::bail!(
-                    "invalid secret option: {other} (expected: no-headers, headers=[FIELD,...], query, body, passthrough=HOST, or passthrough=[HOST,...])"
+                    "invalid secret option: {other} (expected: store=REF, no-headers, headers=[FIELD,...], query, body, passthrough=HOST, or passthrough=[HOST,...])"
                 ),
             }
         }
@@ -3375,6 +3409,14 @@ pub(crate) fn merge_secrets(
             specs.push(parsed);
             continue;
         };
+        match (&existing.store, parsed.store) {
+            (Some(current), Some(reference)) if *current != reference => anyhow::bail!(
+                "secret {} has conflicting `store=` references: `{current}` and `{reference}`",
+                existing.env_var
+            ),
+            (None, Some(reference)) => existing.store = Some(reference),
+            _ => {}
+        }
         extend_unique(&mut existing.allowed_hosts, parsed.allowed_hosts);
         extend_unique(&mut existing.passthrough_hosts, parsed.passthrough_hosts);
         let Some(parsed_rule) = parsed.substitution else {
@@ -3403,6 +3445,27 @@ pub(crate) fn merge_secrets(
         rule.body |= parsed_rule.body;
     }
     Ok(specs)
+}
+
+/// Validate a caller-supplied host secret-store reference.
+///
+/// Rejects empty references, null bytes, and the reserved `msb-managed/`
+/// namespace before any sandbox state is created or modified.
+pub(crate) fn validate_secret_store_reference(reference: &str) -> anyhow::Result<String> {
+    if reference.is_empty() {
+        anyhow::bail!("secret store reference must not be empty");
+    }
+    if reference.contains('\0') {
+        anyhow::bail!("secret store reference must not contain a null byte");
+    }
+    if reference.starts_with(SECRET_STORE_MANAGED_PREFIX) {
+        anyhow::bail!(
+            "secret store reference `{reference}` cannot use the reserved \
+             `{SECRET_STORE_MANAGED_PREFIX}` prefix"
+        );
+    }
+
+    Ok(reference.to_string())
 }
 
 /// Split comma-separated secret options while retaining bracketed host lists.
@@ -4250,6 +4313,112 @@ mod tests {
             );
             assert!(err.contains("API_KEY@HOST"), "unexpected error: {err}");
         }
+    }
+
+    #[test]
+    fn parse_secret_records_store_reference() {
+        let parsed =
+            parse_secret("API_KEY:store=openai/dev,query@api.example.com", "create").unwrap();
+
+        assert_eq!(parsed.env_var, "API_KEY");
+        assert_eq!(parsed.store.as_deref(), Some("openai/dev"));
+        assert_eq!(
+            parsed.source(),
+            SecretSource::Store {
+                reference: "openai/dev".into()
+            }
+        );
+        assert!(parsed.substitution.as_ref().unwrap().query);
+    }
+
+    #[test]
+    fn parse_secret_without_store_reads_same_named_env() {
+        let parsed = parse_secret("API_KEY@api.example.com", "create").unwrap();
+
+        assert_eq!(parsed.store, None);
+        assert_eq!(
+            parsed.source(),
+            SecretSource::Env {
+                var: "API_KEY".into()
+            }
+        );
+    }
+
+    #[test]
+    fn parse_secret_rejects_invalid_store_references() {
+        let cases = [
+            ("API_KEY:store=@h", "must not be empty"),
+            (
+                "API_KEY:store=msb-managed/x@h",
+                "reserved `msb-managed/` prefix",
+            ),
+            ("API_KEY:store=a,store=b@h", "only once"),
+        ];
+
+        for (spec, expected) in cases {
+            let err = parse_secret(spec, "create").unwrap_err().to_string();
+            assert!(err.contains(expected), "{spec}: unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn merge_secrets_combines_matching_store_references() {
+        let flags = [
+            "API_KEY:store=openai/dev@a.example".to_string(),
+            "API_KEY@b.example".to_string(),
+            "API_KEY:store=openai/dev@c.example".to_string(),
+        ];
+
+        let specs = merge_secrets(&flags, "create").unwrap();
+
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].store.as_deref(), Some("openai/dev"));
+        assert_eq!(specs[0].allowed_hosts.len(), 3);
+    }
+
+    #[test]
+    fn merge_secrets_rejects_conflicting_store_references() {
+        let flags = [
+            "API_KEY:store=openai/dev@a.example".to_string(),
+            "API_KEY:store=openai/prod@a.example".to_string(),
+        ];
+
+        let err = merge_secrets(&flags, "create").unwrap_err().to_string();
+
+        assert!(
+            err.contains("conflicting `store=`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn apply_sandbox_opts_records_store_source() {
+        let opts = SandboxOpts {
+            secret: vec!["API_KEY:store=openai/dev@api.example.com".into()],
+            ..Default::default()
+        };
+
+        let config = apply_sandbox_opts(SandboxBuilder::new("test").image("alpine"), &opts)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let secrets = config
+            .spec
+            .network
+            .secrets
+            .expect("network secrets")
+            .secrets;
+
+        assert_eq!(secrets.len(), 1);
+        assert!(secrets[0].value.is_empty());
+        assert_eq!(
+            secrets[0].source,
+            Some(SecretSource::Store {
+                reference: "openai/dev".into()
+            })
+        );
     }
 
     #[test]
