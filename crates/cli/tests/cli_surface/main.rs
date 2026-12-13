@@ -6,6 +6,8 @@ mod image_prune_exclude_from;
 mod jobs_surface;
 #[cfg(feature = "net")]
 mod modify_secret_output;
+#[cfg(feature = "net")]
+mod modify_secret_store;
 mod runtime_version;
 mod service_surface;
 mod snapshot_surface;
