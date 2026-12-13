@@ -108,7 +108,7 @@ Common flags:
 | `--socks4-user-id` | Optional SOCKS4 user ID. Requires a `socks4://` proxy |
 | `--socks5-username`, `--socks5-password-env`, `--socks5-password-store` | SOCKS5 username and exactly one password source: a host environment variable or a host secret-store reference |
 | `--http-connect-username`, `--http-connect-password-env`, `--http-connect-password-store` | HTTP CONNECT username and exactly one password source: a host environment variable or a host secret-store reference; requires an `http://` proxy |
-| `--secret` | Configure `NAME[:OPTIONS]@HOST[,HOST...]`; options control substitution and placeholder passthrough |
+| `--secret` | Configure `NAME[:OPTIONS]@HOST[,HOST...]`; options select a host secret-store source (`store=REF`) and control substitution and placeholder passthrough |
 | `--secret-violation-action` | Set `block`, `block-and-log`, or `block-and-terminate` for blocked placeholders |
 | `--tmpfs` | Mount an in-memory filesystem |
 | `--copy`, `--copy-file`, `--copy-dir`, `--mkdir`, `--rm` | Patch the rootfs before boot |
@@ -675,7 +675,7 @@ Env and workdir changes on a running sandbox apply to commands started afterward
 
 <Accordion title="Secret updates, substitution, and passthrough">
 
-`--secret` reads the same-named host environment variable; inline values are rejected. Options are `query`, `body`, `no-headers`, `headers=[FIELD,...]` (substitute only in those header fields; `headers=*` restores all headers, `*` cannot be combined with named fields, and `headers=` cannot be combined with `no-headers`), and `passthrough=HOST` or `passthrough=[HOST,...]`. Restrict `headers` to the credential header the API reads, since substituting in every header lets a reflecting endpoint return the secret to the guest. Without `query`, `body`, `no-headers`, or `headers=`, modify keeps the secret's current substitution rule. Any of them replaces the whole rule, and unstated locations reset to defaults, so `query` alone re-enables every header. Repeated declarations merge. See [secret updates](/sandboxes/secrets#update-secrets).
+`--secret` reads the same-named host environment variable, or the [host secret store](/cli/secret-commands) reference given by `store=REF`; inline values are rejected. Options are `store=REF`, `query`, `body`, `no-headers`, `headers=[FIELD,...]` (substitute only in those header fields; `headers=*` restores all headers, `*` cannot be combined with named fields, and `headers=` cannot be combined with `no-headers`), and `passthrough=HOST` or `passthrough=[HOST,...]`. Restrict `headers` to the credential header the API reads, since substituting in every header lets a reflecting endpoint return the secret to the guest. Without `query`, `body`, `no-headers`, or `headers=`, modify keeps the secret's current substitution rule. Any of them replaces the whole rule, and unstated locations reset to defaults, so `query` alone re-enables every header. Repeated declarations merge. See [secret updates](/sandboxes/secrets#update-secrets).
 
 </Accordion>
 

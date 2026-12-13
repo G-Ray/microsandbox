@@ -338,11 +338,16 @@ Ranges pair ports in ascending order and expand into individual mappings before 
 
 Every secret requires a non-empty destination allowlist. When `value` is omitted, the host environment variable with the same name is used. An exact `${NAME}` value records `NAME` as the host-side source instead of copying its plaintext into durable config.
 
+For local sandboxes, `store` reads the value from the [host secret store](/cli/secret-commands) instead. Save it once with `msb secret set REF`. Durable config keeps only the reference, and the value is read when the sandbox starts. `store` cannot be combined with `value`, and a higher config layer that sets either one replaces the lower layer's source.
+
 <CodeGroup>
 ```yaml YAML
 secrets:
   OPENAI_API_KEY:
     allow: ["api.openai.com"]
+  API_KEY:
+    store: "service/api-key"
+    allow: ["api.example.com"]
   DATABASE_URL:
     value: "${DB_DSN}"
     allow: ["db.internal"]
@@ -399,7 +404,7 @@ The check uses built-in defaults. It does not select a backend, load global or m
 
 Image and snapshot availability, inherited image/snapshot settings, backend policy, runtime capabilities, host mount availability and disk identity, copy-source existence/type, and guest filesystem checks are skipped. Snapshot selector syntax is checked without opening the snapshot. Explicit `patch_files` are read and validated; patch copy sources are not read or inspected.
 
-Ordinary `${NAME}` references must be set in the checking process, as for `create`. Exact secret `value: "${NAME}"` references and omitted secret values remain unresolved; the secret policy is checked, but secret availability is not. Embedded references such as `prefix-${NAME}` interpolate immediately. `registry.password_env` must be set because creation reads it while loading configuration. Proxy password references remain deferred. No credential values are printed on success.
+Ordinary `${NAME}` references must be set in the checking process, as for `create`. Exact secret `value: "${NAME}"` references, `store` references, and omitted secret values remain unresolved; the secret policy is checked, but secret availability is not. Embedded references such as `prefix-${NAME}` interpolate immediately. `registry.password_env` must be set because creation reads it while loading configuration. Proxy password references remain deferred. No credential values are printed on success.
 
 </Accordion>
 
