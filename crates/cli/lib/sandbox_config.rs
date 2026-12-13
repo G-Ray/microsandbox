@@ -465,6 +465,8 @@ struct TlsInput {
 #[serde(default, deny_unknown_fields)]
 struct SecretInput {
     value: Option<SecretValueInput>,
+    /// Host secret-store reference; mutually exclusive with `value`.
+    store: Option<String>,
     placeholder: Option<String>,
     allow: Option<Vec<String>>,
     #[config_patch(nested)]
@@ -1100,7 +1102,16 @@ fn config_base(path: &Path) -> anyhow::Result<PathBuf> {
 fn merge_secrets(base: &mut BTreeMap<String, SecretInput>, higher: BTreeMap<String, SecretInput>) {
     for (name, higher) in higher {
         match base.get_mut(&name) {
-            Some(current) => SecretInputPatch::from_present_fields(higher).apply_to(current),
+            Some(current) => {
+                // A higher layer that names a value source replaces the lower
+                // layer's source entirely, so `value` and `store` never combine
+                // across layers.
+                if higher.value.is_some() || higher.store.is_some() {
+                    current.value = None;
+                    current.store = None;
+                }
+                SecretInputPatch::from_present_fields(higher).apply_to(current)
+            }
             None => {
                 base.insert(name, higher);
             }
@@ -1927,13 +1938,23 @@ fn materialize_secrets(
 
     let mut entries = Vec::with_capacity(input.len());
     for (name, input) in input {
-        let (value, source) = match &input.value {
-            Some(SecretValueInput::Literal(value)) => (Zeroizing::new(value.clone()), None),
-            Some(SecretValueInput::Environment { env }) => (
+        let (value, source) = match (&input.value, &input.store) {
+            (Some(_), Some(_)) => {
+                anyhow::bail!("secret {name}: `value` and `store` are mutually exclusive")
+            }
+            (None, Some(reference)) => (
+                Zeroizing::new(String::new()),
+                Some(SecretSource::Store {
+                    reference: crate::commands::common::validate_secret_store_reference(reference)
+                        .map_err(|err| anyhow::anyhow!("secret {name}: {err}"))?,
+                }),
+            ),
+            (Some(SecretValueInput::Literal(value)), None) => (Zeroizing::new(value.clone()), None),
+            (Some(SecretValueInput::Environment { env }), None) => (
                 Zeroizing::new(String::new()),
                 Some(SecretSource::Env { var: env.clone() }),
             ),
-            None => (
+            (None, None) => (
                 Zeroizing::new(String::new()),
                 Some(SecretSource::Env { var: name.clone() }),
             ),
@@ -3192,6 +3213,144 @@ TOKEN:
             secret.value,
             Some(SecretValueInput::Environment { ref env }) if env == "HOST_TOKEN"
         ));
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn secret_store_reference_materializes_as_store_source() {
+        use microsandbox_types::SecretSource;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = write_config(
+            dir.path(),
+            "base.yaml",
+            r#"
+secrets:
+  OPENAI_API_KEY:
+    store: "openai/dev"
+    allow: ["api.openai.com"]
+"#,
+        );
+
+        let resolved =
+            resolve(&SandboxConfigSources::default().source(SandboxConfigKind::Root, root))
+                .unwrap();
+        let mut spec = microsandbox_types::SandboxSpec::default();
+        resolved.config_patch.apply_to(&mut spec);
+
+        let secret = &spec.network.secrets.unwrap().secrets[0];
+        assert_eq!(secret.env_var, "OPENAI_API_KEY");
+        assert!(secret.value.is_empty());
+        assert_eq!(secret.source, Some(SecretSource::store("openai/dev")));
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn secret_value_and_store_are_mutually_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = write_config(
+            dir.path(),
+            "base.yaml",
+            r#"
+secrets:
+  TOKEN:
+    value: "${HOST_TOKEN}"
+    store: "service/token"
+    allow: ["api.example.com"]
+"#,
+        );
+
+        let err = resolve(&SandboxConfigSources::default().source(SandboxConfigKind::Root, root))
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.contains("mutually exclusive"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn secret_store_rejects_reserved_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = write_config(
+            dir.path(),
+            "base.yaml",
+            r#"
+secrets:
+  TOKEN:
+    store: "msb-managed/forged"
+    allow: ["api.example.com"]
+"#,
+        );
+
+        let err = resolve(&SandboxConfigSources::default().source(SandboxConfigKind::Root, root))
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("msb-managed/"), "unexpected error: {err}");
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn higher_secret_layer_source_replaces_lower_source() {
+        use microsandbox_types::SecretSource;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = write_config(
+            dir.path(),
+            "base.yaml",
+            r#"
+secrets:
+  TOKEN:
+    value: "${HOST_TOKEN}"
+    allow: ["api.example.com"]
+"#,
+        );
+        let store_layer = write_config(
+            dir.path(),
+            "store.yaml",
+            r#"
+TOKEN:
+  store: "service/token"
+"#,
+        );
+        let env_layer = write_config(
+            dir.path(),
+            "env.yaml",
+            r#"
+TOKEN:
+  value: "${OTHER_TOKEN}"
+"#,
+        );
+
+        let materialize = |sources: SandboxConfigSources| {
+            let resolved = resolve(&sources).unwrap();
+            let mut spec = microsandbox_types::SandboxSpec::default();
+            resolved.config_patch.apply_to(&mut spec);
+            spec.network.secrets.unwrap().secrets.remove(0)
+        };
+        let stored = materialize(
+            SandboxConfigSources::default()
+                .source(SandboxConfigKind::Root, base.clone())
+                .source(SandboxConfigKind::Secrets, store_layer.clone()),
+        );
+        let reverted = materialize(
+            SandboxConfigSources::default()
+                .source(SandboxConfigKind::Root, base)
+                .source(SandboxConfigKind::Secrets, store_layer)
+                .source(SandboxConfigKind::Secrets, env_layer),
+        );
+
+        assert_eq!(stored.source, Some(SecretSource::store("service/token")));
+        assert_eq!(
+            stored.allowed_hosts,
+            vec![microsandbox_types::HostPattern::Exact(
+                "api.example.com".into()
+            )]
+        );
+        assert_eq!(reverted.source, Some(SecretSource::env("OTHER_TOKEN")));
     }
 
     #[cfg(feature = "net")]
